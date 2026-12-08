@@ -113,6 +113,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][apigroup:route.openshift.
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: nsOperator,
 				Name:      controllerName,
+				// HTTP/2 makes the crt-list depend on certificates being shared between routes, see the shared certificate test.
+				Annotations: map[string]string{"ingress.operator.openshift.io/default-enable-http2": "true"},
 			},
 			Spec: operatorv1.IngressControllerSpec{
 				Replicas: ptr.To[int32](1),
@@ -702,6 +704,229 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][apigroup:route.openshift.
 				prevReplicas = replicas
 			}
 		})
+
+		// The tests below cover route certificate updates applied by the Dynamic Config Manager via the HAProxy
+		// runtime API. Comparing the HAProxy PID before and after a change tells a dynamic update from a reload:
+		//
+		//   - replacing the certificate, private key or CA chain of edge and reencrypt routes is dynamic, both for inline and
+		//     external certificates, as well as switching between inline and external certificates;
+		//   - adding or removing the route certificate reloads;
+		//   - changing the destination CA of reencrypt routes reloads;
+		//   - a certificate that starts or stops being shared with another route reloads, since the crt-list changes due to
+		//     HTTP/2 being disabled on shared certificates.
+		//
+		// Every certificate chain is issued by its own root CA, so the served certificate is identified by validating the
+		// chain against the expected root.
+		for _, termination := range []routev1.TLSTerminationType{routev1.TLSTerminationEdge, routev1.TLSTerminationReencrypt} {
+
+			// Rotate the inline certificate a few times, ensuring that the new certificate is served right after
+			// each update and the old one is not anymore. Running more than once ensures that a former transaction
+			// on the HAProxy runtime API doesn't prevent new updates.
+			g.It(fmt.Sprintf("should replace the inline certificate of %s routes without reloading", termination), func() {
+				t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+				host := t.newHost("cert-inline")
+				chain := newTestCertChain(host)
+
+				g.By("creating the route with the initial certificate")
+				t.createRoute(host, chain.applyInline)
+				t.eventuallyTrustedBy(host, chain)
+				pid := t.haproxyPID()
+
+				for i := range 3 {
+					g.By(fmt.Sprintf("replacing the certificate, iteration %d", i+1))
+					newChain := newTestCertChain(host)
+					t.updateRoute(host, newChain.applyInline)
+					t.eventuallyTrustedBy(host, newChain)
+					t.eventuallyNotTrustedBy(host, chain)
+					t.expectSameHAProxyPID(pid, "replacing the certificate, iteration %d", i+1)
+					chain = newChain
+				}
+			})
+
+			// Replace only the CA chain, keeping certificate and private key. The new intermediate CA has the
+			// same subject and key of the former one, but it is issued by another root. This makes the leaf
+			// certificate valid on both chains, and the root CA identifies the chain being served.
+			g.It(fmt.Sprintf("should replace the CA chain of %s routes without reloading", termination), func() {
+				t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+				host := t.newHost("cert-cachain")
+				chain := newTestCertChain(host)
+				crossChain := chain.crossSign()
+				o.Expect(crossChain.leafPEM).To(o.Equal(chain.leafPEM))
+				o.Expect(crossChain.intermediatePEM).NotTo(o.Equal(chain.intermediatePEM))
+
+				g.By("creating the route with the initial CA chain")
+				t.createRoute(host, chain.applyInline)
+				t.eventuallyTrustedBy(host, chain)
+				t.eventuallyNotTrustedBy(host, crossChain)
+				pid := t.haproxyPID()
+
+				g.By("replacing the CA chain only")
+				t.updateRoute(host, func(route *routev1.Route) {
+					route.Spec.TLS.CACertificate = crossChain.intermediatePEM
+				})
+				t.eventuallyTrustedBy(host, crossChain)
+				t.eventuallyNotTrustedBy(host, chain)
+				t.expectSameHAProxyPID(pid, "replacing the CA chain")
+			})
+
+			// Rotate the content of the secret referenced by spec.tls.externalCertificate, which is the most
+			// common way to rotate certificates, e.g. by cert-manager.
+			g.It(fmt.Sprintf("should rotate the external certificate of %s routes without reloading [OCPFeatureGate:RouteExternalCertificate]", termination), func() {
+				t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+				host := t.newHost("cert-external")
+				secretName := names.SimpleNameGenerator.GenerateName("cert-external-")
+				chain := newTestCertChain(host)
+
+				g.By("creating the secret and the route with the initial certificate")
+				t.createCertSecret(secretName, chain)
+				t.createRoute(host, func(route *routev1.Route) {
+					route.Spec.TLS.ExternalCertificate = &routev1.LocalObjectReference{Name: secretName}
+				})
+				t.eventuallyTrustedBy(host, chain)
+				pid := t.haproxyPID()
+
+				for i := range 2 {
+					g.By(fmt.Sprintf("rotating the secret content, iteration %d", i+1))
+					newChain := newTestCertChain(host)
+					t.updateCertSecret(secretName, newChain)
+					t.eventuallyTrustedBy(host, newChain)
+					t.eventuallyNotTrustedBy(host, chain)
+					t.expectSameHAProxyPID(pid, "rotating the secret content, iteration %d", i+1)
+					chain = newChain
+				}
+			})
+
+			// Switching between inline and external certificates is a replacement as well: there is a route
+			// certificate before and after the change.
+			g.It(fmt.Sprintf("should switch %s routes between inline and external certificates without reloading [OCPFeatureGate:RouteExternalCertificate]", termination), func() {
+				t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+				host := t.newHost("cert-switch")
+				secretName := names.SimpleNameGenerator.GenerateName("cert-switch-")
+				inlineChain := newTestCertChain(host)
+				externalChain := newTestCertChain(host)
+				t.createCertSecret(secretName, externalChain)
+
+				g.By("creating the route with an inline certificate")
+				t.createRoute(host, inlineChain.applyInline)
+				t.eventuallyTrustedBy(host, inlineChain)
+				pid := t.haproxyPID()
+
+				g.By("switching from inline to external certificate")
+				t.updateRoute(host, func(route *routev1.Route) {
+					inlineChain.clearInlineCertificate(route)
+					route.Spec.TLS.ExternalCertificate = &routev1.LocalObjectReference{Name: secretName}
+				})
+				t.eventuallyTrustedBy(host, externalChain)
+				t.expectSameHAProxyPID(pid, "switching from inline to external certificate")
+
+				g.By("switching from external to inline certificate")
+				newInlineChain := newTestCertChain(host)
+				t.updateRoute(host, func(route *routev1.Route) {
+					route.Spec.TLS.ExternalCertificate = nil
+					newInlineChain.applyInline(route)
+				})
+				t.eventuallyTrustedBy(host, newInlineChain)
+				t.expectSameHAProxyPID(pid, "switching from external to inline certificate")
+			})
+
+			// Adding or removing a certificate changes the crt-list, which is only applied via reload. Without
+			// a certificate the route is served by the router's default certificate.
+			g.It(fmt.Sprintf("should reload when adding or removing the certificate of %s routes", termination), func() {
+				t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+				host := t.newHost("cert-addremove")
+				chain := newTestCertChain(host)
+
+				g.By("creating the route without certificate")
+				t.createRoute(host)
+				_, err := execPodWaitURL(ctx, t.execPod, host, true, "/hostname", http.StatusOK, dcmIngressTimeout)
+				o.Expect(err).NotTo(o.HaveOccurred())
+				t.eventuallyNotTrustedBy(host, chain)
+				pid := t.haproxyPID()
+
+				g.By("adding a certificate")
+				t.updateRoute(host, chain.applyInline)
+				t.eventuallyTrustedBy(host, chain)
+				pid = t.eventuallyNewHAProxyPID(pid, "adding a certificate")
+
+				g.By("removing the certificate")
+				t.updateRoute(host, chain.clearInlineCertificate)
+				t.eventuallyNotTrustedBy(host, chain)
+				_, err = execPodWaitURL(ctx, t.execPod, host, true, "/hostname", http.StatusOK, dcmIngressTimeout)
+				o.Expect(err).NotTo(o.HaveOccurred())
+				t.eventuallyNewHAProxyPID(pid, "removing the certificate")
+			})
+
+			// HTTP/2 is not advertised on certificates shared between routes, so a certificate that starts or
+			// stops being shared changes the crt-list, which is only applied via reload. A replacement with a
+			// non-shared certificate continues to be dynamic.
+			if termination == routev1.TLSTerminationEdge {
+				g.It(fmt.Sprintf("should reload when the certificate of %s routes starts or stops being shared", termination), func() {
+					t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+					host := t.newHost("cert-unique")
+					sharingHost := t.newHost("cert-shared")
+					chain := newTestCertChain(host)
+					sharedChain := newTestCertChain(host, sharingHost)
+
+					g.By("creating routes with distinct certificates")
+					t.createRoute(sharingHost, sharedChain.applyInline)
+					t.createRoute(host, chain.applyInline)
+					t.eventuallyTrustedBy(sharingHost, sharedChain)
+					t.eventuallyTrustedBy(host, chain)
+					pid := t.haproxyPID()
+
+					g.By("replacing the certificate with the one already used by another route")
+					t.updateRoute(host, sharedChain.applyInline)
+					t.eventuallyTrustedBy(host, sharedChain)
+					pid = t.eventuallyNewHAProxyPID(pid, "sharing the certificate")
+
+					g.By("replacing the shared certificate with a distinct one")
+					chain = newTestCertChain(host)
+					t.updateRoute(host, chain.applyInline)
+					t.eventuallyTrustedBy(host, chain)
+					pid = t.eventuallyNewHAProxyPID(pid, "unsharing the certificate")
+
+					g.By("replacing the distinct certificate with another distinct one")
+					chain = newTestCertChain(host)
+					t.updateRoute(host, chain.applyInline)
+					t.eventuallyTrustedBy(host, chain)
+					t.expectSameHAProxyPID(pid, "replacing a distinct certificate")
+				})
+			}
+
+			// HAProxy doesn't apply CA file updates on servers without a client certificate, so destination CA
+			// changes are applied via reload. The route certificate is kept, so the PID is the only evidence.
+			if termination == routev1.TLSTerminationReencrypt {
+				g.It(fmt.Sprintf("should reload when the destination CA of %s routes changes", termination), func() {
+					t := newDCMCertTest(ctx, oc, execPod, routeSelectorSet, termination, dcmIngressTimeout)
+					host := t.newHost("cert-destca")
+					chain := newTestCertChain(host)
+
+					serviceCA, err := oc.AdminKubeClient().CoreV1().ConfigMaps(oc.Namespace()).Get(ctx, "openshift-service-ca.crt", metav1.GetOptions{})
+					o.Expect(err).NotTo(o.HaveOccurred())
+					serviceCAPEM := serviceCA.Data["service-ca.crt"]
+					o.Expect(serviceCAPEM).NotTo(o.BeEmpty())
+
+					g.By("creating the route using the default destination CA")
+					t.createRoute(host, chain.applyInline)
+					t.eventuallyTrustedBy(host, chain)
+					pid := t.haproxyPID()
+
+					g.By("adding the destination CA")
+					t.updateRoute(host, func(route *routev1.Route) {
+						route.Spec.TLS.DestinationCACertificate = serviceCAPEM
+					})
+					pid = t.eventuallyNewHAProxyPID(pid, "adding the destination CA")
+					t.eventuallyTrustedBy(host, chain)
+
+					g.By("changing the destination CA")
+					t.updateRoute(host, func(route *routev1.Route) {
+						route.Spec.TLS.DestinationCACertificate = serviceCAPEM + newTestCertChain(host).rootPEM
+					})
+					t.eventuallyNewHAProxyPID(pid, "changing the destination CA")
+					t.eventuallyTrustedBy(host, chain)
+				})
+			}
+		}
 	})
 })
 
@@ -753,12 +978,39 @@ func innerExecPodReadURL(execPod execPodRef, host string, secure bool, abspath s
 	// Skipping Squid if configured by dropping its envvars: we are running from inside the router pod,
 	// using the loopback address, and resolving a hostname not known by neither the local DNS nor the Squid proxy.
 	cmd := fmt.Sprintf("env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy curl -ksS --max-time %d -w '\n%%{http_code}' --resolve %s:%d:%s %q", fastTimeoutSeconds, host, port, execPod.ipAddress, uri)
+	return execPodRunCurl(execPod, cmd)
+}
+
+// execPodReadURLWithCA runs an HTTPS request in the provided exec pod, validating the server certificate against
+// the provided root CA instead of using `-k`. The CA is piped to curl's stdin, so nothing is written in the pod.
+func execPodReadURLWithCA(execPod execPodRef, host, abspath, caPEM string) (code int, output string, err error) {
+	host = exutil.IPUrl(host)
+	uri := fmt.Sprintf("https://%s:443%s", host, abspath)
+	cmd := fmt.Sprintf("printf '%%s' '%s' | env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy curl -sS --cacert /dev/stdin --max-time %d -w '\\n%%{http_code}' --resolve %s:443:%s %q", caPEM, fastTimeoutSeconds, host, execPod.ipAddress, uri)
+	return execPodRunCurl(execPod, cmd)
+}
+
+type curlErrorCode int
+
+const (
+	curlEmptyResponseError    curlErrorCode = 52 // Empty response from server, means a FIN or RST from the server side.
+	curlPeerVerificationError curlErrorCode = 60 // SSL certificate problem, covers both untrusted chain and hostname mismatch.
+)
+
+// isCurlError checks for curl error codes.
+func isCurlError(err error, code curlErrorCode) bool {
+	var codeExitError exec.CodeExitError
+	return errors.As(err, &codeExitError) && codeExitError.Code == int(code)
+}
+
+// execPodRunCurl runs a curl command line in the provided exec pod. The command line should use `-w '\n%{http_code}'`,
+// so the response code can be parsed. In case the server response is empty, the response code is `0` and no error is reported.
+// Other curl failures are reported as an exec.CodeExitError having curl's exit code.
+func execPodRunCurl(execPod execPodRef, cmd string) (code int, output string, err error) {
 	output, err = e2eoutput.RunHostCmd(execPod.Namespace, execPod.Name, cmd)
 
-	// Checking for curl's "(52) empty response from server", this means a FIN or RST from the server side.
-	// We handle this by returning response code `0` and no error.
-	var codeExitError exec.CodeExitError
-	if errors.As(err, &codeExitError) && codeExitError.Code == 52 {
+	// Checking for empty response from server. We handle this by returning response code `0` and no error.
+	if isCurlError(err, curlEmptyResponseError) {
 		return 0, "", nil
 	}
 	if err != nil {
